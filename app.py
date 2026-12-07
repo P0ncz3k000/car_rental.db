@@ -4,6 +4,7 @@ from flask import Flask, render_template, request, redirect, url_for, session, f
 import sqlite3
 from datetime import datetime
 from werkzeug.utils import secure_filename
+from werkzeug.security import generate_password_hash, check_password_hash
 
 app = Flask(__name__)
 app.secret_key = 'tajny_klucz_projektu_wypozyczalnia'
@@ -26,6 +27,17 @@ def odswiez_statusy(conn):
             conn.commit()
         except sqlite3.OperationalError:
             pass
+
+    # Automatyczne zahaszowanie starych haseł (plain-text), jeśli jeszcze istnieją w bazie
+    uzytkownicy = conn.execute("SELECT id, password FROM users").fetchall()
+    zaktualizowano_hasla = False
+    for u in uzytkownicy:
+        pwd = u['password'] or ''
+        if not (pwd.startswith('scrypt:') or pwd.startswith('pbkdf2:')):
+            conn.execute("UPDATE users SET password = ? WHERE id = ?", (generate_password_hash(pwd), u['id']))
+            zaktualizowano_hasla = True
+    if zaktualizowano_hasla:
+        conn.commit()
 
     dzis = datetime.now().strftime('%Y-%m-%d')
     przeterminowane = conn.execute('''
@@ -62,7 +74,9 @@ def register():
             flash('Użytkownik o takim adresie e-mail już istnieje!', 'danger')
             conn.close()
             return redirect(url_for('register'))
-        conn.execute("INSERT INTO users (name, email, password) VALUES (?, ?, ?)", (name, email, password))
+
+        zahaszowane_haslo = generate_password_hash(password)
+        conn.execute("INSERT INTO users (name, email, password) VALUES (?, ?, ?)", (name, email, zahaszowane_haslo))
         conn.commit()
         conn.close()
         flash('Konto zostało pomyślnie utworzone! Możesz się zalogować.', 'success')
@@ -75,9 +89,10 @@ def login_page():
         email = request.form['email']
         password = request.form['password']
         conn = get_db_connection()
-        user = conn.execute("SELECT * FROM users WHERE email = ? AND password = ?", (email, password)).fetchone()
+        odswiez_statusy(conn)
+        user = conn.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
         conn.close()
-        if user:
+        if user and check_password_hash(user['password'], password):
             session['user_id'] = user['id']
             session['user_name'] = user['name']
             session['user_role'] = user['role']
@@ -186,8 +201,33 @@ def dashboard():
             JOIN cars c ON r.car_id = c.id
             ORDER BY r.id DESC
         ''').fetchall()
+        wszyscy_uzytkownicy = conn.execute('SELECT id, name, email, role, password FROM users ORDER BY id ASC').fetchall()
         conn.close()
-        return render_template('dashboard.html', auta=wszystkie_auta, rezerwacje=wszystkie_rezerwacje, suma_wydatkow=0)
+
+        # Obliczanie statystyk dla kafelków w Panelu Admina
+        calkowity_przychod = sum(
+            r['total_price'] for r in wszystkie_rezerwacje
+            if (r['status'] or 'oczekująca') != 'anulowana'
+        )
+        aktywne_rezerwacje = sum(
+            1 for r in wszystkie_rezerwacje
+            if (r['status'] or 'oczekująca') in ['oczekująca', 'zatwierdzona', 'w trakcie']
+        )
+        statystyki = {
+            'przychod': calkowity_przychod,
+            'liczba_aut': len(wszystkie_auta),
+            'aktywne_rezerwacje': aktywne_rezerwacje,
+            'liczba_uzytkownikow': len(wszyscy_uzytkownicy)
+        }
+
+        return render_template(
+            'dashboard.html',
+            auta=wszystkie_auta,
+            rezerwacje=wszystkie_rezerwacje,
+            uzytkownicy=wszyscy_uzytkownicy,
+            statystyki=statystyki,
+            suma_wydatkow=0
+        )
 
     rezerwacje = conn.execute('''
         SELECT r.id, r.start_date, r.end_date, r.total_price, r.status, c.brand, c.model, c.year
@@ -316,6 +356,61 @@ def admin_status_rezerwacji(res_id):
     conn.commit()
     conn.close()
     flash('Zmieniono status rezerwacji!', 'success')
+    return redirect(url_for('dashboard'))
+
+@app.route('/admin/zmien-role/<int:user_id>', methods=['POST'])
+def admin_zmien_role(user_id):
+    if session.get('role') != 'admin':
+        return redirect(url_for('strona_glowna'))
+
+    if user_id == session.get('user_id'):
+        flash('Nie możesz zmienić roli swojemu własnemu kontu!', 'danger')
+        return redirect(url_for('dashboard'))
+
+    nowa_rola = request.form.get('role', 'client')
+    if nowa_rola not in ['client', 'admin']:
+        nowa_rola = 'client'
+
+    conn = get_db_connection()
+    conn.execute('UPDATE users SET role = ? WHERE id = ?', (nowa_rola, user_id))
+    conn.commit()
+    conn.close()
+    flash(f'Zaktualizowano uprawnienia użytkownika na: {nowa_rola.upper()}!', 'success')
+    return redirect(url_for('dashboard'))
+
+@app.route('/admin/reset-hasla/<int:user_id>', methods=['POST'])
+def admin_reset_hasla(user_id):
+    if session.get('role') != 'admin':
+        return redirect(url_for('strona_glowna'))
+
+    nowe_haslo = request.form['new_password']
+    conn = get_db_connection()
+    conn.execute('UPDATE users SET password = ? WHERE id = ?', (generate_password_hash(nowe_haslo), user_id))
+    conn.commit()
+    conn.close()
+    flash('Ustawiono nowe zahaszowane hasło dla użytkownika!', 'success')
+    return redirect(url_for('dashboard'))
+
+@app.route('/admin/usun-uzytkownika/<int:user_id>', methods=['POST'])
+def admin_usun_uzytkownika(user_id):
+    if session.get('role') != 'admin':
+        return redirect(url_for('strona_glowna'))
+
+    if user_id == session.get('user_id'):
+        flash('Nie możesz usunąć swojego własnego konta administratora!', 'danger')
+        return redirect(url_for('dashboard'))
+
+    conn = get_db_connection()
+    rezerwacje_usera = conn.execute("SELECT car_id FROM reservations WHERE user_id = ?", (user_id,)).fetchall()
+    for r in rezerwacje_usera:
+        conn.execute("UPDATE cars SET status = 'available' WHERE id = ?", (r['car_id'],))
+
+    conn.execute('DELETE FROM reservations WHERE user_id = ?', (user_id,))
+    conn.execute('DELETE FROM users WHERE id = ?', (user_id,))
+    conn.commit()
+    conn.close()
+
+    flash('Konto użytkownika oraz jego rezerwacje zostały usunięte.', 'info')
     return redirect(url_for('dashboard'))
 
 if __name__ == '__main__':
