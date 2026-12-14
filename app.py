@@ -204,7 +204,6 @@ def dashboard():
         wszyscy_uzytkownicy = conn.execute('SELECT id, name, email, role, password FROM users ORDER BY id ASC').fetchall()
         conn.close()
 
-        # Obliczanie statystyk dla kafelków w Panelu Admina
         calkowity_przychod = sum(
             r['total_price'] for r in wszystkie_rezerwacje
             if (r['status'] or 'oczekująca') != 'anulowana'
@@ -257,6 +256,33 @@ def cancel_reservation(res_id):
     
     flash('Rezerwacja została pomyślnie anulowana.', 'info')
     return redirect(url_for('dashboard'))
+
+@app.route('/usun-konto', methods=['POST'])
+def usun_wlasne_konto():
+    if 'user_id' not in session:
+        return redirect(url_for('login_page'))
+
+    if session.get('role') == 'admin':
+        flash('Konto administratora nie może zostać usunięte z tego poziomu.', 'danger')
+        return redirect(url_for('dashboard'))
+
+    user_id = session['user_id']
+    conn = get_db_connection()
+
+    # Zwolnienie aut powiązanych z rezerwacjami usuwanego klienta
+    rezerwacje_klienta = conn.execute("SELECT car_id FROM reservations WHERE user_id = ?", (user_id,)).fetchall()
+    for r in rezerwacje_klienta:
+        conn.execute("UPDATE cars SET status = 'available' WHERE id = ?", (r['car_id'],))
+
+    # Usunięcie rezerwacji i konta użytkownika z bazy
+    conn.execute("DELETE FROM reservations WHERE user_id = ?", (user_id,))
+    conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+    conn.commit()
+    conn.close()
+
+    session.clear()
+    flash('Twoje konto oraz powiązane rezerwacje zostały trwale usunięte.', 'info')
+    return redirect(url_for('strona_glowna'))
 
 def zapisz_zdjecie(file):
     if file and file.filename != '':
